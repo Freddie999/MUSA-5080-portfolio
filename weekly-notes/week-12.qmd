@@ -2,7 +2,7 @@
 title: "Week 12: Space-Time Prediction"
 description: "Forecasting Indego departures with hourly panels, temporal lags, Poisson models, and simple baselines."
 author: "Frederick Abalo"
-date: "2026-11-20"
+date: "2026-11-25"
 format:
   html:
     toc: true
