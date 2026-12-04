@@ -1,0 +1,665 @@
+---
+title: "Week 12: Space-Time Prediction"
+description: "Forecasting Indego departures with hourly panels, temporal lags, Poisson models, and simple baselines."
+author: "Frederick Abalo"
+date: "2026-11-20"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+execute:
+  echo: true
+  eval: true
+  message: false
+  warning: true
+---
+
+## The problem: where will bikes be needed next?
+
+Indego bikes do not stay evenly distributed across Philadelphia. People check bikes out at one station and return them somewhere else. Some stations lose bikes while others accumulate them. Rebalancing trucks move bikes between stations.
+
+A forecast can help operators plan these movements before a station runs out. The question in class was:
+
+**For each station, how many trips will start during a particular future hour?**
+
+This brings together **space** and **time**. Stations have different patterns, and the same station behaves differently at different hours and on different days.
+
+The hourly interval is a modeling choice. The raw trip records have timestamps, but the operational decision determines whether five-minute, hourly, or longer intervals are useful. Here, the outcome is the count of departures in each hour. We are not modeling destinations or net changes in the number of available bikes.
+
+### Departures are not the same as all demand
+
+The transcript ended with an important question: if a station records zero trips, did nobody want a bike, or were no bikes available?
+
+The supplied trip file cannot distinguish those situations. It records completed checkouts, not every attempted checkout or the station's inventory at every moment.
+
+A zero can reflect:
+
+- No one choosing to start a trip.
+- People wanting a bike when none was available.
+- A station not operating during that period.
+
+We therefore forecast **recorded departures**, which are an incomplete measure of underlying demand. A departure forecast alone is also not a complete rebalancing plan: arrivals, current inventory, and station capacity matter.
+
+## Start with a simple prediction
+
+The opening exercise placed us at **6:00 AM on Wednesday, March 12, 2025**. We had to predict departures between **7:00 and 9:59 AM**. That is three hourly intervals: 7–8, 8–9, and 9–10.
+
+The available clues were distance to City Hall, departures earlier that morning, departures during the same morning window yesterday, and departures during the same window last Wednesday.
+
+```{r}
+#| label: packages
+library(tidyverse)
+library(lubridate)
+```
+
+```{r}
+#| label: opening-exercise
+opening <- tibble(
+  station = c(3012, 3066, 3034, 3022, 3038, 3010),
+  cityhall_miles = c(1.0, 0.7, 1.3, 1.1, 1.7, 0.4),
+  early_today = c(0, 0, 1, 0, 1, 2),
+  yesterday = c(24, 15, 14, 6, 0, 8),
+  last_wednesday = c(16, 15, 13, 2, 0, 9),
+  actual = c(20, 13, 7, 10, 6, 9)
+) %>%
+  mutate(average_forecast = (yesterday + last_wednesday) / 2)
+
+knitr::kable(opening)
+
+opening %>%
+  summarize(
+    yesterday_MAE = mean(abs(actual - yesterday)),
+    last_week_MAE = mean(abs(actual - last_wednesday)),
+    average_MAE = mean(abs(actual - average_forecast))
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+Yesterday alone gives an MAE of **4.0 trips**. Last Wednesday gives **4.33**, while averaging the two gives **3.5**.
+
+The average works best among these three options for this six-station exercise. That does not establish that it will always be best.
+
+Station **3038** had zero departures in both comparison windows but six in the actual window. Copying past counts cannot anticipate every change. Early-morning activity may also tell us little about the later commuting period.
+
+## From cross-sectional data to a panel
+
+Previously, one row often represented a house, tract, or grid cell. Now, one row represents a **station at an hour**.
+
+| Data structure | One row represents | Example |
+|---|---|---|
+| Cross-section | One place or entity at a given snapshot | One station's total trips |
+| Panel | One entity observed at one time | Station 3012 at 7:00 AM on March 12 |
+
+A station appears in many rows because we observe it repeatedly. The station identifier and timestamp together identify a station-hour.
+
+### Load and aggregate the trip records
+
+The example uses the supplied **2025 Q1 Indego trip file**, covering January through March. `start_station` identifies the origin, and `start_time` identifies when the trip began. The timestamps are local Philadelphia clock times.
+
+```{r}
+#| label: read-indego
+indego_raw <- read_csv(
+  "data/indego-trips-2025-q1.csv",
+  col_types = cols_only(
+    start_time = col_character(),
+    start_station = col_character(),
+    start_lat = col_double(),
+    start_lon = col_double()
+  ),
+  show_col_types = FALSE
+)
+
+local_tz <- "America/New_York"
+quarter_start <- ymd_hm("2025-01-01 00:00", tz = local_tz)
+quarter_end <- ymd_hm("2025-04-01 00:00", tz = local_tz)
+
+indego <- indego_raw %>%
+  filter(!is.na(start_lat), !is.na(start_lon)) %>%
+  mutate(
+    start_time = mdy_hm(start_time, tz = local_tz),
+    interval60 = floor_date(start_time, unit = "hour")
+  )
+
+stopifnot(!anyNA(indego$start_time))
+indego <- indego %>%
+  filter(start_time >= quarter_start, start_time < quarter_end)
+
+indego %>%
+  summarize(trips = n(), stations = n_distinct(start_station)) %>%
+  knitr::kable()
+```
+
+`cols_only()` reads the columns used here and gives them explicit types. Station IDs are identifiers, so they are stored as text. `mdy_hm()` reads month/day/year timestamps with hours and minutes. `floor_date()` assigns each trip to the start of its hour: 8:47 becomes 8:00.
+
+Six records have missing origin coordinates, all with station ID 3000. Removing those records gives **201,582 trips across 264 stations**, consistent with the station count used in class. This is an explicit study-data choice, not a claim that all missing-coordinate trips are invalid.
+
+### Missing rows need attention
+
+A trip file has a row when a trip occurs. If no trip starts at a station during an hour, there is no corresponding trip row.
+
+After counting trips, we must create the missing station-hour combinations. Otherwise, the model sees only hours with activity.
+
+```{r}
+#| label: complete-hourly-panel
+all_hours <- seq(
+  from = quarter_start,
+  to = quarter_end - hours(1),
+  by = "hour"
+)
+
+hourly_counts <- indego %>%
+  count(start_station, interval60, name = "Trip_Count")
+
+study_panel <- hourly_counts %>%
+  complete(
+    start_station,
+    interval60 = all_hours,
+    fill = list(Trip_Count = 0)
+  ) %>%
+  arrange(start_station, interval60)
+
+study_panel %>%
+  summarize(
+    station_hours = n(),
+    hours_with_trips = sum(Trip_Count > 0),
+    zero_hours = sum(Trip_Count == 0),
+    zero_percent = mean(Trip_Count == 0) * 100
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+`count()` produces observed station-hour counts. `complete()` creates every combination of the station IDs and the hourly sequence. `fill` assigns zero to newly created counts.
+
+The supplied file has **122,503 station-hours with trips** after the coordinate filter. About **78.5%** of the completed panel has zero recorded departures.
+
+The slides show 264 × 2,160 = **570,240** rows, treating all 90 days as 24-hour days. The code above respects Philadelphia's daylight-saving transition on March 9: the clock skips an hour. It therefore has **2,159 elapsed hours and 569,976 rows**. This difference comes from timestamp handling, not lost trip records.
+
+Completing the panel does not tell us whether every station was open throughout the quarter. Before interpreting a created zero as an operating station with no activity, we would need station operating-history information. The trip file alone does not supply that history.
+
+## Temporal lags: previous values from the same station
+
+A **temporal lag** is an earlier value of the outcome. A single lag is not an average of earlier values.
+
+With one row per elapsed hour:
+
+| Feature | Value used |
+|---|---|
+| `lag1` | Count one hour earlier |
+| `lag3` | Count three hours earlier |
+| `lag24` | Count 24 hours earlier |
+| `lag168` | Count 168 hours earlier: 24 × 7 |
+
+Away from daylight-saving changes, 24 hours earlier is the same clock hour yesterday, and 168 hours earlier is the same clock hour last week. Across a clock change, elapsed-hour and local-calendar comparisons differ by an hour. The executable example uses elapsed-hour lags consistently.
+
+### Why the zero rows matter for lags
+
+Suppose a station has two trips at 7:00 AM and one at 10:00 AM, with no trips during the intervening hours.
+
+| Hour | Completed count | Previous row's count |
+|---|---:|---:|
+| 7:00 | 2 | — |
+| 8:00 | 0 | 2 |
+| 9:00 | 0 | 0 |
+| 10:00 | 1 | 0 |
+
+Without the 8:00 and 9:00 rows, `lag(..., 1)` at 10:00 would return the 7:00 value. It would mean **one row earlier**, which in that incomplete table is three hours earlier.
+
+`lag()` does not inspect the timestamps and work out how much time passed. We make row offsets meaningful by constructing a regular sequence first.
+
+```{r}
+#| label: temporal-features
+study_panel <- study_panel %>%
+  arrange(start_station, interval60) %>%
+  group_by(start_station) %>%
+  mutate(
+    lag1 = lag(Trip_Count, 1),
+    lag3 = lag(Trip_Count, 3),
+    lag24 = lag(Trip_Count, 24),
+    lag168 = lag(Trip_Count, 168)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    hour_f = factor(hour(interval60), levels = 0:23),
+    dotw = factor(
+      wday(interval60, week_start = 1),
+      levels = 1:7,
+      labels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    ),
+    day = as.Date(interval60, tz = local_tz)
+  )
+```
+
+- `arrange()` puts each station's observations in chronological order.
+- `group_by(start_station)` prevents the previous station's values from becoming another station's lags.
+- `ungroup()` ends that grouping before subsequent operations.
+- The earliest rows have missing lag values because earlier history is unavailable. Missing history is not the same as zero trips.
+- `hour_f` and `dotw` are categorical predictors. Midnight and Monday are their reference categories.
+
+The slides warn that `wday(label = TRUE)` returns an ordered factor. That can produce polynomial contrast names such as `dotw.L` and `dotw.Q`. The ordinary factor constructed above gives comparisons with Monday instead.
+
+## Forecast horizon: what do we actually know?
+
+A feature is useful only if it is available when the forecast is issued.
+
+At **6:00 AM**, suppose we predict departures during **8:00–8:59 AM**:
+
+| Feature for the 8:00 target hour | Refers to | Available at 6:00? |
+|---|---|---|
+| `lag1` | 7:00–7:59 today | No: that hour is in the future |
+| `lag2` | 6:00–6:59 today | No: that hour has not finished |
+| `lag3` | 5:00–5:59 today | Yes, assuming records arrive promptly |
+| `lag24` | 8:00–8:59 yesterday | Yes |
+| `lag168` | 8:00–8:59 last week | Yes |
+
+Using `lag1` in this forecast would leak information from the future. A feature can be earlier than the target hour and still be unavailable at the forecast's issue time.
+
+The models below use `lag3`, `lag24`, and `lag168`. They represent a rolling forecast issued two hours before each target hour begins, using completed earlier hours. The early `lag1` calculation illustrates the concept but is not used in these model formulas.
+
+## Train on the past, test on the future
+
+The class split was:
+
+- **Training:** January 8 through March 4, 2025.
+- **Testing:** March 5 through March 31, 2025.
+
+The first week supplies history for weekly lags. A random split would mix past and future observations and would not reproduce the forecasting task.
+
+### Stations first observed in the test period
+
+The slides describe seven stations opening in March. The supplied file confirms seven stations with trips in the test period but none in the training period. First observed trips alone do not establish the exact opening date.
+
+A station fixed-effect model has no fitted station coefficient for a new station. To compare that model fairly with the others, the following evaluation uses the **257 stations observed in both periods**.
+
+```{r}
+#| label: temporal-train-test-split
+train_start <- ymd_hm("2025-01-08 00:00", tz = local_tz)
+cutoff <- ymd_hm("2025-03-05 00:00", tz = local_tz)
+
+train_station_ids <- indego %>%
+  filter(start_time >= train_start, start_time < cutoff) %>%
+  distinct(start_station) %>%
+  pull(start_station)
+
+test_station_ids <- indego %>%
+  filter(start_time >= cutoff) %>%
+  distinct(start_station) %>%
+  pull(start_station)
+
+common_stations <- intersect(train_station_ids, test_station_ids)
+new_station_ids <- setdiff(test_station_ids, train_station_ids)
+
+model_panel <- study_panel %>%
+  filter(start_station %in% common_stations, interval60 >= train_start) %>%
+  mutate(station_f = factor(start_station, levels = sort(common_stations))) %>%
+  drop_na(lag3, lag24, lag168)
+
+train <- model_panel %>% filter(interval60 < cutoff)
+test <- model_panel %>% filter(interval60 >= cutoff)
+
+tibble(
+  training_rows = nrow(train),
+  test_rows = nrow(test),
+  common_stations = length(common_stations),
+  new_test_stations = length(new_station_ids)
+) %>%
+  knitr::kable()
+```
+
+This gives **345,408 training rows** and **166,279 test rows**. The slides' test count is 166,536; the difference is one skipped daylight-saving hour for each of the 257 stations.
+
+The station set is restricted for this retrospective comparison. The results describe those shared stations, not performance at new stations.
+
+The model is fitted on training data only. During the test period, earlier observed test counts can enter later lag features because this is a **rolling forecast**. It is not a forecast of all March hours issued once on March 4. That latter task would not have access to observations collected later in March.
+
+## Why use Poisson regression again?
+
+Hourly departures are counts: 0, 1, 2, and so on. A Poisson model with a log link predicts a positive expected count:
+
+$$
+\log(\mu_i)=\beta_0+\beta_1x_{i1}+\cdots,
+\qquad \mu_i=\exp(\beta_0+\beta_1x_{i1}+\cdots).
+$$
+
+The observed count is an integer. The expected count can be a decimal such as 1.7 trips.
+
+The class slides report negative test predictions from OLS for **5.6%** of cases in the hour-and-day model and **18.4%** in an OLS model with lags and station effects. Negative departures have no practical meaning.
+
+Poisson prevents negative expected counts. It does not guarantee good forecasting performance or solve every problem caused by many zeros. Many zeros alone are not sufficient reason to select a negative binomial model; the distribution of the counts needs examination. The worked models here follow the class's Poisson approach.
+
+### Interpreting coefficients
+
+Exponentiating a coefficient gives a multiplier for the expected count, holding other predictors fixed. Since all rows cover the same one-hour exposure, this can also be read as a relative hourly rate.
+
+| Slide example | Coefficient | Multiplier | Interpretation |
+|---|---:|---:|---|
+| 8 AM | 1.89 | About 6.6 | About 6.6 times the midnight expected count, on the same day category |
+| 5 PM | 2.17 | About 8.8 | About 8.8 times the midnight expected count, on the same day category |
+| Saturday | −0.32 | About 0.73 | About 27% fewer expected trips than Monday, at the same hour |
+
+A negative Poisson coefficient does not imply a negative predicted count. It reduces a positive expected count multiplicatively.
+
+## Log-transforming lag predictors
+
+The Poisson **link** transforms the expected outcome. It does **not** automatically transform the predictors.
+
+Suppose a raw count predictor enters as:
+
+$$
+\log(\mu)=\cdots+0.2\times\text{lag24}.
+$$
+
+The contribution to the expected-count multiplier is then:
+
+- With `lag24 = 2`: $e^{0.4}\approx1.49$.
+- With `lag24 = 20`: $e^4\approx54.60$.
+
+Large lag values can therefore produce very large predictions. The class tried `log1p()` to compress that input scale:
+
+$$
+\operatorname{log1p}(x)=\log(1+x).
+$$
+
+Adding one permits zero: `log1p(0)` is zero, while `log(0)` is negative infinity.
+
+```{r}
+#| label: log-lag-illustration
+lag_values <- tibble(lag_count = c(0, 1, 2, 5, 10, 20)) %>%
+  mutate(
+    log_count = log1p(lag_count),
+    raw_multiplier = exp(0.2 * lag_count),
+    logged_multiplier = exp(0.2 * log_count)
+  )
+
+knitr::kable(lag_values, digits = 3)
+```
+
+This table holds the coefficient at 0.2 to show the effect of changing the input scale. When fitting real models, the coefficients are re-estimated.
+
+The slides report RMSE of **1.02** for hour and day, **1.80** after adding raw lags, and **0.91** after using logged lags. Adding predictors did not automatically improve the model. Transforming the lag counts helped in that comparison.
+
+Logging every count predictor is not a universal rule. It is a feature choice whose usefulness should be evaluated on future data.
+
+## Fit the class model sequence
+
+These formulas put the discussed features together. The numerical results below are calculated from the supplied data and explicit preprocessing above; the slides' reported comparisons are identified separately.
+
+```{r}
+#| label: fit-poisson-models
+model_time <- glm(
+  Trip_Count ~ hour_f + dotw,
+  family = poisson(link = "log"),
+  data = train,
+  model = FALSE
+)
+
+model_lags <- glm(
+  Trip_Count ~ hour_f + dotw +
+    log1p(lag3) + log1p(lag24) + log1p(lag168),
+  family = poisson(link = "log"),
+  data = train,
+  model = FALSE
+)
+
+model_station <- glm(
+  Trip_Count ~ hour_f + dotw +
+    log1p(lag3) + log1p(lag24) + log1p(lag168) + station_f,
+  family = poisson(link = "log"),
+  data = train,
+  model = FALSE
+)
+```
+
+The sequence asks whether past activity and station identity improve on hour-of-day and day-of-week patterns.
+
+`station_f` gives each station its own baseline adjustment relative to a reference station. The other coefficients are shared in this formula. A fixed effect is not the same as a separate slope for every station.
+
+The slides found station effects more useful than distance to City Hall. A single distance cannot capture every difference between stations. However, a location-based predictor can be calculated for a new station; a station-specific coefficient requires observations from that station during training.
+
+The transcript also discussed possible spatial predictors: population, commercial activity, universities, parks and trails, and nearby road safety. Those were ideas for explaining use, not features already present in the supplied trip file.
+
+## Compare with simple baselines
+
+A fitted model should be compared with straightforward alternatives:
+
+1. **Always zero:** predict no departures for every station-hour.
+2. **Last week:** use the observed count 168 elapsed hours earlier.
+3. **Training lookup:** use the training-period mean for that station, weekday, and hour.
+
+The lookup must be computed from training data. Using the whole quarter would leak test outcomes into the forecast.
+
+```{r}
+#| label: baselines-and-predictions
+lookup <- train %>%
+  group_by(start_station, dotw, hour_f) %>%
+  summarize(pred_lookup = mean(Trip_Count), .groups = "drop")
+
+scored <- test %>%
+  left_join(lookup, by = c("start_station", "dotw", "hour_f")) %>%
+  mutate(
+    pred_zero = 0,
+    pred_week = lag168,
+    pred_time = predict(model_time, newdata = test, type = "response"),
+    pred_lags = predict(model_lags, newdata = test, type = "response"),
+    pred_station = predict(model_station, newdata = test, type = "response")
+  )
+
+prediction_columns <- c(
+  "pred_zero", "pred_week", "pred_lookup",
+  "pred_time", "pred_lags", "pred_station"
+)
+stopifnot(nrow(scored) == nrow(test))
+stopifnot(all(is.finite(as.matrix(scored[prediction_columns]))))
+```
+
+`type = "response"` returns expected departure counts. Without it, `predict()` for a GLM defaults to the link scale, which here is log expected count.
+
+The join attaches a historical average to each test row. Matching on all three keys matters: a Monday morning at one station should not receive another station's Saturday afternoon average.
+
+## MAE and RMSE answer different questions
+
+$$
+\operatorname{MAE}=\frac{1}{n}\sum_i|y_i-\hat y_i|
+$$
+
+$$
+\operatorname{RMSE}=\sqrt{\frac{1}{n}\sum_i(y_i-\hat y_i)^2}
+$$
+
+Both are measured in trips per station-hour. RMSE places more weight on large errors because it squares them before averaging.
+
+```{r}
+#| label: evaluate-forecasts
+model_labels <- c(
+  pred_zero = "Always zero",
+  pred_week = "Last week",
+  pred_lookup = "Training lookup",
+  pred_time = "Poisson: hour + day",
+  pred_lags = "Poisson: logged lags",
+  pred_station = "Poisson: lags + station effects"
+)
+
+scores <- map_dfr(prediction_columns, function(column) {
+  error <- scored$Trip_Count - scored[[column]]
+  tibble(
+    model = unname(model_labels[column]),
+    MAE = mean(abs(error)),
+    RMSE = sqrt(mean(error^2))
+  )
+})
+
+scores %>%
+  arrange(RMSE) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+#| label: compare-forecast-errors
+#| fig-height: 5
+#| fig-cap: "All methods are evaluated on the same held-out station-hours. Lower error is better."
+scores %>%
+  pivot_longer(c(MAE, RMSE), names_to = "metric", values_to = "error") %>%
+  ggplot(aes(x = error, y = reorder(model, error))) +
+  geom_col(fill = "steelblue") +
+  facet_wrap(~ metric, scales = "free_x") +
+  labs(
+    title = "Do the models improve on simple forecasts?",
+    x = "Error in trips per station-hour",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+### Why can predicting zero score well?
+
+About 73% of test station-hours in the slides have zero departures. The supplied data and timestamp treatment above give about 72.5%.
+
+A zero forecast is exactly right for those rows. It can therefore achieve a low MAE while missing busy stations and rush hours badly. Under absolute-error loss, the ideal point prediction is a conditional median; the Poisson model instead estimates a conditional mean. When most outcomes are zero, those targets can differ.
+
+In class, the lookup table had the lowest MAE among the tested methods. The best fitted model had slightly lower RMSE than the lookup, with only a small difference. A more complicated model should earn its complexity through useful improvements.
+
+A forecast of zero everywhere would give operators no signal to move bikes toward busy stations. A low metric can therefore coexist with an unhelpful operational recommendation. RMSE emphasizes large misses, but the appropriate evaluation still depends on what the operators need to do.
+
+## Look at when the model misses
+
+A single average can hide changes across the test period. The slides report that the best model underpredicted **25 of 27 test days**. On March 29, it predicted about **1,800 trips**, compared with **4,155 observed trips** across the evaluated stations.
+
+That pattern suggests a systematic change between training and testing. Winter patterns may not represent later, warmer conditions. Weather is a plausible missing predictor, but the plot alone does not establish the cause.
+
+```{r}
+#| label: daily-test-patterns
+#| fig-height: 4.5
+daily_test <- scored %>%
+  group_by(day) %>%
+  summarize(
+    Observed = sum(Trip_Count),
+    Station_model = sum(pred_station),
+    Training_lookup = sum(pred_lookup),
+    .groups = "drop"
+  )
+
+daily_test %>%
+  pivot_longer(-day, names_to = "series", values_to = "trips") %>%
+  ggplot(aes(x = day, y = trips, color = series)) +
+  geom_line(linewidth = 0.8) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Observed and predicted daily departures",
+    subtitle = "March test period, stations observed in both periods",
+    x = NULL,
+    y = "Trips per day",
+    color = NULL
+  ) +
+  theme_minimal()
+
+daily_test %>%
+  summarize(
+    test_days = n(),
+    days_station_model_underpredicts = sum(Station_model < Observed)
+  ) %>%
+  knitr::kable()
+```
+
+The chart and count above are produced by the explicit model in these notes. Comparisons depend on the exact formula, station set, forecast horizon, and timestamp handling.
+
+The **4,155** figure is a total for the shared-station evaluation set. The raw file has **4,189** departures on March 29 across all stations. Keep the population being summarized consistent when comparing totals.
+
+## Rare events: the Eagles parade
+
+The slides identify February 14, 2025 as the Eagles parade day. There were **4,192 recorded trips**, compared with an average of about **2,319 on other Fridays** in the slide comparison.
+
+A parade indicator was associated with a fitted multiplier of approximately $e^{0.65}\approx1.9$: almost twice the expected count, holding the other included features fixed.
+
+```{r}
+#| label: parade-day-plot
+#| fig-height: 4.5
+daily_observed <- indego %>%
+  mutate(day = as.Date(start_time, tz = local_tz)) %>%
+  count(day, name = "trips")
+
+ggplot(daily_observed, aes(x = day, y = trips)) +
+  geom_line(color = "steelblue", linewidth = 0.7) +
+  geom_point(
+    data = daily_observed %>% filter(day == as.Date("2025-02-14")),
+    color = "firebrick", size = 3
+  ) +
+  geom_vline(
+    xintercept = as.Date("2025-02-14"),
+    linetype = "dashed", color = "firebrick"
+  ) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(
+    title = "Daily departures during the first quarter",
+    subtitle = "The marked date is February 14, the parade day",
+    x = NULL, y = "Recorded departures"
+  ) +
+  theme_minimal()
+```
+
+The event occurred during training, not during the March test period. The slide comparison reports no improvement in test MAE from adding the indicator. Since there is no parade in the test period, that split cannot directly test whether the estimated parade effect generalizes to another parade.
+
+A calendar effect can be useful when the event is known at forecast time. A feature that identifies an unexpected event only after it happened would not help a genuine advance forecast. More historical coverage would allow examination of recurring seasons, holidays, and events; one winter quarter provides limited examples.
+
+## Weather: align the times before joining
+
+The lab asks students to add weather. The transcript emphasized that temporal units and time zones deserve the same care as coordinate systems in spatial analysis.
+
+The slides identify three practical issues:
+
+1. **Trip timestamps are local; `riem` weather timestamps are UTC.** Convert the weather timestamps to the same local zone before creating matching hourly keys.
+2. **An airport may report multiple observations per hour.** Aggregate to one row per hour before joining to the station-hour panel.
+3. **Availability matters.** Actual weather observed during a future target hour is not known when issuing an earlier forecast. An operational forecast needs weather information available at issue time, such as a weather forecast or an already completed observation.
+
+The weather workflow has this structure; `weather_raw` represents the weather data obtained in the lab:
+
+```r
+weather_hourly <- weather_raw %>%
+  mutate(
+    valid = ymd_hms(valid, tz = "UTC"),
+    local_time = with_tz(valid, "America/New_York"),
+    interval60 = floor_date(local_time, "hour")
+  ) %>%
+  group_by(interval60) %>%
+  summarize(
+    temperature_f = if (all(is.na(tmpf))) {
+      NA_real_
+    } else {
+      mean(tmpf, na.rm = TRUE)
+    },
+    .groups = "drop"
+  )
+
+panel_weather <- study_panel %>%
+  left_join(weather_hourly, by = "interval60")
+```
+
+`tmpf` is the temperature-in-Fahrenheit field in the usual airport weather data used by `riem`. The timestamp parser must match the downloaded format; if the timestamp is already a date-time object, it does not need parsing again.
+
+`with_tz()` represents the same instant in another zone. Simply assigning a different zone label to already interpreted timestamps can change their meaning.
+
+If weather has two rows for an hour, a join can duplicate every station-hour matching that hour. Check that the weather key is unique and that the panel row count does not increase after joining.
+
+For the two-hour-ahead task used above, target-hour observed weather is suitable only for an explicitly labeled retrospective analysis, not as an available forecasting input. The weather acquisition and extension remain separate from the trip-only calculations here.
+
+## What I should remember
+
+| Idea | Why it matters |
+|---|---|
+| Define the unit | One row is one station at one hour |
+| Complete the panel | Missing zero-trip rows distort the outcome distribution and row-based lags |
+| Sort and group before lagging | Earlier values must belong to the same station and the correct time |
+| Respect the forecast horizon | Only use information available when issuing the prediction |
+| Train on past data | A future test period reflects the forecasting task |
+| Log link versus logged predictors | Poisson links the expected outcome to the linear predictor; logging an input is a separate choice |
+| Compare simple baselines | A model must improve on easy alternatives in a useful way |
+| Examine both MAE and RMSE | Many zeros can make a weak operational forecast look good on MAE |
+| Check changes over time | Seasonal changes and events can make old patterns less useful |
+| Account for new stations | Station fixed effects cannot estimate a new station's specific effect |
+| Align temporal data | Time zones, hourly aggregation, and daylight-saving changes affect joins and lags |
+| Describe the outcome honestly | Recorded departures do not capture all unmet demand |
+
+## Sources
+
+- Dr. Elizabeth Delmelle, *Space-Time Prediction: Week 12*, slides dated November 20, 2026.
+- Class transcript: Indego forecasting, temporal lags, baseline comparisons, and the distinction between checkouts and demand.
+- [Indego trip-data documentation](https://www.rideindego.com/about/data/) and the supplied 2025 Q1 trip archive.
