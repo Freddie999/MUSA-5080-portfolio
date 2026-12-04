@@ -2,7 +2,7 @@
 title: "Week 11: Classification Thresholds, ROC Curves and AUC"
 description: "Confusion matrices, sensitivity, specificity, threshold tradeoffs, and who bears the errors."
 author: "Frederick Abalo"
-date: "2026-11-24"
+date: "2026-11-13"
 format:
   html:
     toc: true
