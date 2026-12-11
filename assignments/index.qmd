@@ -16,3 +16,5 @@ listing:
 ---
 
 Analyses completed for MUSA 5080: Public Policy Analytics, with methods, code, findings, and reflections.
+
+For our final project, we used past crashes to help Philadelphia choose school crossings for a field review. [Read *Which Five Schools?*](final_project.qmd)

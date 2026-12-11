@@ -13,6 +13,7 @@ project:
     - "assignments/assignment4.qmd"
     - "assignments/assignment5.qmd"
     - "assignments/assignment6.qmd"
+    - "assignments/final_project.qmd"
     - "weekly-notes/*.qmd"
   resources:
     - "reports/*.html"
