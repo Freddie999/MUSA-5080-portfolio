@@ -14,6 +14,7 @@ project:
     - "assignments/assignment5.qmd"
     - "assignments/assignment6.qmd"
     - "assignments/final_project.qmd"
+    - "assignments/final_slides.qmd"
     - "weekly-notes/*.qmd"
   resources:
     - "reports/*.html"

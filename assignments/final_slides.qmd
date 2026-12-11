@@ -1,0 +1,398 @@
+---
+pagetitle: "Which school crossings need a closer look?"
+format:
+  revealjs:
+    theme: simple
+    width: 1280
+    height: 720
+    margin: 0.07
+    center: false
+    slide-number: c/t
+    controls: true
+    progress: true
+    transition: fade
+    embed-resources: true
+    include-in-header:
+      text: |
+        <style>
+        .reveal{font:34px/1.32 system-ui,-apple-system,sans-serif;color:#203831;--r-link-color:#155e4b;--r-selection-background-color:#d4ece1}
+        .reveal .slides{text-align:left}
+        .reveal h2{font:760 1.52em/1.07 system-ui,sans-serif;letter-spacing:-.04em;text-transform:none;color:#164e41;margin:.12em 0 .56em}
+        .reveal p{margin:.38em 0;line-height:1.32}
+        .reveal strong{color:#174f42}
+        .reveal .pair{display:grid;grid-template-columns:1fr 1fr;gap:5%;align-items:center}
+        .reveal .visual{grid-template-columns:42% 54%;gap:4%}
+        .reveal .maps{grid-template-columns:29% 67%;gap:4%}
+        .reveal .pair>*{min-width:0}
+        .reveal .pair img{display:block;max-width:100%;max-height:382px;object-fit:contain;margin:0 auto}
+        .reveal figure,.reveal figure p,.reveal .cell-output-display p{margin:0}
+        .reveal .pair .cell img{width:auto}
+        .reveal .maps img{max-height:260px}
+        .reveal .maps p{margin:.12em 0}
+        .reveal .maps~p{margin:.22em 0}
+        .reveal .minor,.reveal .minor p{font-size:24px;line-height:1.3;color:#4d665e}
+        .reveal .caption{font-size:22px;color:#4d665e}
+        .reveal .stat{color:#115744;font-weight:800;letter-spacing:-.06em;font-size:2.75em;line-height:1;margin:.08em 0}
+        .reveal .key{padding:.3em 0 .12em .55em;border-left:5px solid #bc5e30;font-size:1.02em;font-weight:650;margin:.65em 0 .15em}
+        .reveal .small-head{color:#9d4a24;font-weight:730;font-size:.73em;letter-spacing:.015em}
+        .reveal .cover h2,.reveal .closing h2{color:#e3f1e9;max-width:1000px;font-size:2.12em}
+        .reveal .cover p,.reveal .closing p{color:#f1f6ec}
+        .reveal .cover .small-head,.reveal .closing .small-head{color:#f6c99d}
+        .reveal .cover .byline{font-size:.68em;margin-top:1.9em}
+        .reveal .cover .pair img{border-radius:8px;height:270px}
+        .reveal .closing strong{color:#ffd1a9}
+        .reveal .report-link a{color:#c9e9df;font-size:24px;text-decoration:underline}
+        .reveal table{margin:.25em 0 .4em;font-variant-numeric:tabular-nums;font-size:.91em;width:100%;border-collapse:collapse}
+        .reveal table th,.reveal table td{border:0;border-bottom:1px solid #cfdbd4;padding:.30em .38em;text-align:left}
+        .reveal table th{font-size:.78em;color:#29584a}
+        .reveal .data-table{width:100%}
+        .reveal .map-source{font-size:18px;color:#586b64}
+        .reveal .slide-number{font-size:15px}
+        @media(prefers-reduced-motion:reduce){.reveal *{animation-duration:.001ms!important;transition-duration:.001ms!important}}
+        </style>
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: pilot-geography
+#| include: false
+library(sf)
+library(dplyr)
+library(ggplot2)
+data_dir <- "assignments/which-five-schools-review/data/final_project"
+results <- readRDS(file.path(data_dir, "results_asof.rds"))
+streets <- st_read(file.path(data_dir, "school_pilot_blocks.geojson"), quiet = TRUE) %>%
+  st_transform(st_crs(results$council))
+pilot <- streets %>% filter(zone) %>% group_by(site) %>% summarise(.groups = "drop")
+pins <- st_centroid(pilot)
+girard <- streets %>% filter(site == "Future")
+camera_block <- girard %>% filter(zone)
+xy <- st_coordinates(camera_block)
+ends <- tibble(x = xy[c(which.min(xy[,1]), which.max(xy[,1])), 1],
+               y = xy[c(which.min(xy[,1]), which.max(xy[,1])), 2],
+               street = c("N 40th St", "N 39th St"))
+green <- "#195c4b"
+orange <- "#b35427"
+conwell <- results$picks %>% filter(school_name == "Conwell, Russell")
+map_style <- theme_void() + theme(plot.margin = margin(4, 4, 4, 4))
+```
+
+## Which school crossings need a closer look? {#which-five-schools .cover background-color="#133f35"}
+
+::::: {.pair}
+::: {}
+[Philadelphia’s school speed cameras]{.small-head}
+
+The Philadelphia Parking Authority and the City’s transportation office chose the first five zones using historical crash data. We’d add a September forecast and flag schools that appear on only one list for field review.
+:::
+::: {}
+```{r}
+#| label: cover-block
+#| fig-width: 6
+#| fig-height: 3.2
+#| fig-alt: "The West Girard school camera block highlighted within the surrounding street grid."
+ggplot(girard) + geom_sf(colour="#a0b6a7", linewidth=.9) +
+  geom_sf(data=camera_block, colour="#efab77", linewidth=3.5, lineend="round") +
+  coord_sf(xlim=range(ends$x)+c(-550,550), ylim=range(ends$y)+c(-430,430), datum=NA) +
+  theme_void() + theme(panel.background=element_rect(fill="#214e42",colour=NA),
+                       plot.background=element_rect(fill="#214e42",colour=NA))
+```
+:::
+:::::
+
+[Frederick Abalo · Leo Leung · Yogi Patnaik · Emmanuel Sampson  
+MUSA 5080]{.byline}
+
+::: notes
+The Parking Authority and the City’s transportation office used crash and injury records to pick Philadelphia’s first five camera zones. We used a five-year crash count as a simple benchmark. Where our forecast names a different school, we’d ask an engineer to check the crossing.
+:::
+
+## What counts as a crash near a school?
+
+::::: {.pair .visual}
+::: {}
+**549 school locations.** For each school year we counted reported crashes involving a pedestrian or cyclist within **400 metres** of the nearest school.
+
+We used weekdays in September–June, **7–9 a.m. and 2–4 p.m.** Each row represents one school location in one school year.
+
+[[PennDOT crash records](https://opendataphilly.org/datasets/crashes/) · [2016 school locations](https://www.pasda.psu.edu/uci/DataSummary.aspx?dataset=148)]{.map-source}
+:::
+::: {}
+![](which-five-schools-review/slide-figures/school-crashes-and-zones.png){fig-alt="Philadelphia map with school-window pedestrian and bicycle crashes and six matched authorized zones."}
+
+[Orange points mark 1,558 reported crashes in the school-hour window.]{.caption}
+:::
+:::::
+
+::: notes
+Each dot is a reported pedestrian or bicycle crash during arrival or dismissal hours. We matched crash records to the nearest school. Near misses go unrecorded, and we don’t know whether the person hurt was a student.
+:::
+
+## How does the model make a forecast?
+
+::::: {.pair}
+::: {}
+[What happened near this school last calendar year?]{.small-head}
+
+1. Pedestrian and bicycle crashes during school hours
+2. Pedestrian and bicycle crashes at any time
+3. All reported crashes
+:::
+::: {}
+[What happened near the five closest schools?]{.small-head}
+
+Average pedestrian and bicycle crash count at those schools, across all hours.
+
+The **Poisson model** learns from earlier school years how these four counts relate to the next year’s school-hour crash count.
+:::
+:::::
+
+::: notes
+Every September, we forecast a school year’s worth of crashes. Poisson regression suits that question because it predicts counts. It learns from the school’s crash history and from the five closest schools.
+:::
+
+## Why did Conwell make the list?
+
+[Conwell, Russell · September 2023 historical forecast]{.small-head}
+
+::::: {.pair}
+::: {}
+| Prior calendar year around Conwell | Crashes |
+|---|---:|
+| School-hour pedestrian or bicycle | `r conwell$lag1_y` |
+| All-hour pedestrian or bicycle | `r conwell$lag1_pb` |
+| All types, all hours | `r conwell$lag1_all` |
+| Five nearby schools, all-hour pedestrian or bicycle average | `r conwell$nb_lag1_pb` |
+:::
+::: {}
+<div class="stat">`r sprintf("%.2f", conwell$pred)`</div>
+
+expected school-hour pedestrian or bicycle crashes in 2023–24.
+
+Conwell ranked first for a field review. The past-count rule also picked it.
+:::
+:::::
+
+::: notes
+Around Conwell, one pedestrian or bicycle crash happened during school hours in 2022, and sixteen happened across all hours. With the other inputs, that gave a forecast of about one crash. Both lists picked Conwell.
+:::
+
+## How did we choose and test the model?
+
+**Choose a model.** Six Poisson models competed on 2020–21 data. Two tied on crashes at their five picks. The model with nearby crash history had the lower average prediction error.
+
+**Give each method five visits.** One list ranks schools by forecast. The other ranks them by up to five years of past pedestrian and bicycle crashes. Both allow one pick per council district and require 800 metres between picks.
+
+**Test on later school years.** Each September forecast uses earlier records. For the September 2022 test, crash predictors end in December 2021. We scored each list on the crashes that followed.
+
+::: notes
+We compared six models on an earlier school year. Then each method got five visits, with the same district and spacing limits. We picked schools before looking at the following year’s crashes.
+:::
+
+## Across four years, the two lists were close
+
+::::: {.pair}
+::: {}
+```{r}
+results$roll %>%
+  transmute(`School year`=paste0(sy, "–", substr(sy + 1, 3, 4)),
+            `Forecast picks`=model_top5, `Past-count picks`=rule5_top5) %>%
+  knitr::kable()
+```
+
+[Reported school-hour crashes at each method’s five picks. Each method led twice.]{.caption}
+:::
+::: {}
+<div class="stat">`r sum(results$roll$model_top5)` vs. `r sum(results$roll$rule5_top5)`</div>
+
+crashes across four test years. We’d keep the past-count list and use the forecast to spot schools it misses.
+:::
+:::::
+
+::: notes
+Across four test years, twenty crashes happened near the forecast’s picks and nineteen near the past-count picks. Each method led twice. With results that close, we’d keep the past-count list. Here’s one school the forecast added.
+:::
+
+## One school explains the 2022–23 difference
+
+::::: {.pair .visual}
+::: {}
+**Ijoba Shule** appeared on both lists. Two crashes followed.
+
+**Delaware Valley High School** appeared only on the forecast list. Four crashes followed.
+
+Those four account for the entire **6 to 2** difference in 2022–23.
+
+[In a sensitivity check using records one year older, the forecast’s five picks saw 2 crashes and the past-count picks saw 4.]{.caption}
+:::
+::: {}
+![](which-five-schools-review/slide-figures/held-out-picks.png){fig-alt="Map of the historical 2022–23 lists. Ijoba Shule had two crashes and Delaware Valley High School had four."}
+:::
+:::::
+
+::: notes
+Both lists picked Ijoba Shule in this test year. Two crashes followed. Only the forecast picked Delaware Valley High School, where four followed. That one school explains the whole gap that year. Using older records reversed the result, so we’d verify the latest data before using the list.
+:::
+
+## Where would an engineer go next?
+
+::::: {.pair .visual}
+::: {}
+For **2023–24**, three schools appeared on both five-school lists. Two appeared only on the forecast list and two only on the count list.
+
+**Delaware Valley** appeared only on the forecast list. **Ijoba Shule** appeared only on the count list. Check the crash locations at all four disputed sites before scheduling a speed survey.
+:::
+::: {}
+![](which-five-schools-review/slide-figures/screening-shortlists.png){fig-alt="Map showing three shared picks and two unique picks per method in the 2023–24 screening exercise."}
+:::
+:::::
+
+::: notes
+A year later, three schools made both lists. Four appeared on just one. Those four go to an engineer who can check the crash reports and ask crossing guards where children actually cross.
+:::
+
+## Which school areas might the shortlist miss?
+
+::::: {.pair .visual}
+::: {}
+In **2022–23**, schools in middle-income tracts accounted for **35%** of the observed school-hour crashes.
+
+They held **15%** of the forecast’s top 20 places and **25%** of the past-count top 20.
+
+[The forecast also underpredicted this group by 0.10 crashes per school on average. Groups use Census tract income.]{.caption}
+:::
+::: {}
+![](which-five-schools-review/slide-figures/income-and-screening.png){fig-alt="Chart comparing the share of observed crashes and top-20 places by neighborhood income group."}
+:::
+:::::
+
+[A missed crossing can leave children exposed. Let schools and crossing guards request a review.]{.key}
+
+::: notes
+Middle-income school areas had thirty-five percent of crashes but only three of our top twenty places. A missed crossing can leave families exposed. An unnecessary visit costs staff time. If enforcement follows, ticketed drivers pay the fines. Crossing guards should be able to flag a missed site.
+:::
+
+## What would we measure on West Girard? {#west-girard}
+
+[High School of the Future · one of the five original pilot zones]{.small-head}
+
+::::: {.pair .maps}
+::: {}
+```{r}
+#| label: map-pilot-locator
+#| fig-width: 4.1
+#| fig-height: 3.6
+#| fig-alt: "Philadelphia city boundary and the five 2026 launch blocks. The orange point identifies West Girard Avenue."
+ggplot() +
+  geom_sf(data = st_union(results$council), fill = "#e9efe8", colour = "#8a9a91") +
+  geom_sf(data = pins, size = 3.2, colour = green) +
+  geom_sf(data = filter(pins, site == "Future"), size = 4.8, shape = 21,
+          fill = orange, colour = "white", stroke = 1) +
+  coord_sf(datum = NA) + map_style
+```
+[Orange marks West Girard.]{.caption}
+:::
+::: {}
+```{r}
+#| label: map-west-girard
+#| fig-width: 7.9
+#| fig-height: 3.6
+#| fig-alt: "Street map highlighting West Girard Avenue between North 39th Street on the east and North 40th Street on the west. An arrow points westbound toward 40th."
+ggplot() +
+  geom_sf(data = girard, colour = "#c4cfc7", linewidth = .85) +
+  geom_sf(data = camera_block, colour = orange, linewidth = 3, lineend = "round") +
+  geom_point(data = ends, aes(x, y), colour = orange, size = 2.5) +
+  geom_label(data = ends, aes(x, y + 150, label = street),
+             colour = green, fill = "white", size = 4.3, linewidth = 0) +
+  annotate("segment", x = ends$x[2] - 70, xend = ends$x[1] + 70,
+           y = ends$y[2] - 170, yend = ends$y[1] - 170, colour = green,
+           linewidth = 1, arrow = grid::arrow(length = grid::unit(3, "mm"))) +
+  annotate("label", x = mean(ends$x), y = mean(ends$y) - 295,
+           label = "Westbound to 40th", fill = "white", colour = green,
+           linewidth = 0, size = 4.5) +
+  coord_sf(xlim = range(ends$x) + c(-300, 300),
+           ylim = range(ends$y) + c(-390, 260), datum = NA) + map_style
+```
+[The arrow follows westbound traffic from 39th toward 40th Street.]{.caption}
+:::
+:::::
+
+[At dismissal, count vehicles in each direction and measure the share above the posted limit.]{.key}
+
+[[PPA launch locations](https://philapark.org/2026/02/ppa-to-launch-school-zone-speed-cameras-with-60-day-warning-period-to-begin-february-17th-full-enforcement-starts-april-20th/) · [Philadelphia street centerlines](https://opendataphilly.org/datasets/street-centerlines/)]{.map-source}
+
+::: notes
+West Girard is one of the original camera blocks. Westbound drivers go from 39th toward 40th. At dismissal, a counter can tell us how many out of every hundred drivers speed in each direction.
+:::
+
+## Why a drop after installation can be misleading
+
+::::: {.pair .visual}
+::: {}
+Before the camera pilot, the ten schools selected for particularly high recent counts averaged **3.35** crashes in the selection period and **0.65** in the following school year.
+
+That’s an **81% decline** before the pilot even began.
+:::
+::: {}
+![](which-five-schools-review/slide-figures/pre-pilot-crash-counts.png){fig-alt="Pre-pilot data show an 81 percent drop after selection on one high year and a 41 percent drop when using a five-year history."}
+:::
+:::::
+
+::: notes
+Knowing that drivers speed here leaves a question. Crashes fell even before the pilot at schools picked after a bad year. How much of a later drop could we credit to a camera?
+:::
+
+## Which schools get cameras installed first? {#installation-lottery}
+
+**Future study.** Suppose four comparable crossings have been approved and two installation slots are available.
+
+::::: {.pair}
+::: {}
+[Two schools drawn first]{.small-head}
+
+Install the visible cameras and signs. Measure speeds with independent counters.
+:::
+::: {}
+[Two schools drawn later]{.small-head}
+
+For the same weeks, keep measuring speeds with independent counters until these schools get their installations.
+:::
+:::::
+
+[Measure speeds at all four sites before any new cameras or signs go up.]{.key}
+
+::: notes
+Suppose four approved crossings are equally ready and only two can go first. Draw names for installation order. Count speeds at all four before new signs or cameras appear, then again during the same weeks. Drivers slowing at the sight of a camera are part of the effect.
+:::
+
+## How much did installation change speeding? {#example-effect}
+
+[Illustrative speed counts for the proposed study]{.small-head}
+
+| Share of vehicles above the posted limit | Before | Same weeks after first installations | Change |
+|---|---:|---:|---:|
+| Early-installation schools | 20% | 12% | 8 points lower |
+| Schools still waiting | 20% | 17% | 3 points lower |
+
+[8 − 3 = **5 percentage points**. In this example, the early schools had five fewer speeding vehicles per 100 beyond the decline at waiting schools.]{.key}
+
+::: notes
+These figures are hypothetical. Speeding fell eight points at the early schools and three at those still waiting. The extra five points are our estimate of what installation changed. Four schools would give us an early estimate. Injuries would take longer to measure.
+:::
+
+## What should the City do with the model? {.closing background-color="#133f35"}
+
+**Next month**, update the crash records and school roster. Give the Parking Authority and City engineers both five-school lists, with disagreements marked.
+
+**Before choosing a camera**, check the street, ask the crossing guard and measure speeds. A field visit could point to a safer crossing design instead.
+
+**For future installations**, compare speeds at early and waiting sites and track injuries over time.
+
+[[Read the full analysis on Frederick’s portfolio](https://freddie999.github.io/MUSA-5080-portfolio/assignments/final_project.html){target="_blank" rel="noopener"}]{.report-link}
+
+::: notes
+Next month, we’d refresh both lists and send disagreements to City engineers. If a visit uncovers a hazard, the engineer can recommend a camera, a crossing redesign, or another fix that fits that block.
+:::
